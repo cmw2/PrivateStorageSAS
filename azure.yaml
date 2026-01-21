@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+
+name: private-storage-sas
+metadata:
+  template: private-storage-sas@0.0.1
+
+infra:
+  provider: bicep
+  path: infra
+
+services:
+  web:
+    project: src/web
+    language: python
+    host: appservice
