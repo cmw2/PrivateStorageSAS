@@ -29,6 +29,20 @@ param deployerPrincipalId string = ''
 @description('Name of the SSL certificate in Key Vault (leave empty to skip HTTPS configuration)')
 param sslCertificateName string = ''
 
+@description('Base64-encoded PFX certificate (generate with: [Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx")))')
+@secure()
+param sslCertificatePfxBase64 string = ''
+
+@description('Password for the PFX certificate')
+@secure()
+param sslCertificatePassword string = ''
+
+@description('Deployer IP address for Key Vault access when locked down (get with: Invoke-RestMethod ipify.org)')
+param deployerIpAddress string = ''
+
+@description('Lock down Key Vault network access (default true for production)')
+param lockDownKeyVault bool = true
+
 @description('Tags to apply to all resources')
 param tags object = {
   Environment: environmentName
@@ -217,41 +231,6 @@ resource privateDnsZoneLinkWebsites 'Microsoft.Network/privateDnsZones/virtualNe
 }
 
 // ============================================================================
-// Custom Domain Private DNS Zone
-// ============================================================================
-// This allows the App Gateway to resolve the custom domain to the App Service
-// private endpoint via CNAME chain: storage-poc.cmw-ms.com -> app-cmwstgpoc.privatelink.azurewebsites.net
-
-@description('Private DNS Zone for custom domain (internal resolution)')
-resource privateDnsZoneCustomDomain 'Microsoft.Network/privateDnsZones@2024-06-01' = {
-  name: 'cmw-ms.com'
-  location: 'global'
-  tags: tags
-}
-
-resource privateDnsZoneLinkCustomDomain 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {
-  parent: privateDnsZoneCustomDomain
-  name: 'link-${vnetName}'
-  location: 'global'
-  properties: {
-    registrationEnabled: false
-    virtualNetwork: { id: virtualNetwork.outputs.resourceId }
-  }
-}
-
-@description('CNAME record pointing custom domain to App Service private endpoint FQDN')
-resource customDomainCname 'Microsoft.Network/privateDnsZones/CNAME@2024-06-01' = {
-  parent: privateDnsZoneCustomDomain
-  name: 'storage-poc'
-  properties: {
-    ttl: 300
-    cnameRecord: {
-      cname: '${appServiceName}.privatelink.azurewebsites.net'
-    }
-  }
-}
-
-// ============================================================================
 // User-Assigned Managed Identity
 // ============================================================================
 
@@ -316,11 +295,16 @@ module keyVault 'br/public:avm/res/key-vault/vault:0.11.2' = {
     enablePurgeProtection: false
     enableSoftDelete: false
     sku: 'standard'
-    // Note: App Gateway fetches certs from control plane (outside VNet), so we need to allow public access
-    // For production, consider using a PFX cert directly on App Gateway instead
+    // Key Vault network access control
+    // Set lockDownKeyVault=false for initial deployment to allow certificate import
     networkAcls: {
       bypass: 'AzureServices'
-      defaultAction: 'Allow'
+      defaultAction: lockDownKeyVault ? 'Deny' : 'Allow'
+      ipRules: lockDownKeyVault && !empty(deployerIpAddress) ? [
+        {
+          value: deployerIpAddress
+        }
+      ] : []
     }
     privateEndpoints: [
       {
@@ -361,6 +345,23 @@ module keyVault 'br/public:avm/res/key-vault/vault:0.11.2' = {
         principalType: 'User'
       }
     ] : [])
+  }
+}
+
+// ============================================================================
+// Import SSL Certificate to Key Vault
+// ============================================================================
+
+@description('Import SSL certificate to Key Vault from base64 PFX')
+resource sslCertificateImport 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (!empty(sslCertificateName) && !empty(sslCertificatePfxBase64)) {
+  name: '${keyVaultName}/${sslCertificateName}'
+  dependsOn: [keyVault]
+  properties: {
+    value: sslCertificatePfxBase64
+    contentType: 'application/x-pkcs12'
+    attributes: {
+      enabled: true
+    }
   }
 }
 
@@ -473,12 +474,14 @@ resource appService 'Microsoft.Web/sites@2023-12-01' = {
   properties: {
     serverFarmId: appServicePlan.id
     httpsOnly: true
+    publicNetworkAccess: 'Enabled' // Must be Enabled for SCM deployment; main site protected by IP restrictions
     virtualNetworkSubnetId: virtualNetwork.outputs.subnetResourceIds[2] // snet-appservice
     vnetRouteAllEnabled: true
     siteConfig: {
       linuxFxVersion: 'PYTHON|3.11'
       alwaysOn: false // B1 doesn't support Always On
       ftpsState: 'Disabled'
+      webSocketsEnabled: true // Required for Streamlit real-time updates
       appCommandLine: 'python -m pip install -r requirements.txt && python -m streamlit run app.py --server.port 8000 --server.address 0.0.0.0 --server.headless true --server.enableCORS false --server.enableXsrfProtection false'
       appSettings: [
         {
@@ -510,6 +513,41 @@ resource appService 'Microsoft.Web/sites@2023-12-01' = {
           value: '~3'
         }
       ]
+      // Main site: Allow only from App Gateway subnet (private endpoint traffic)
+      ipSecurityRestrictions: [
+        {
+          name: 'AllowAppGatewaySubnet'
+          description: 'Allow traffic from Application Gateway subnet'
+          action: 'Allow'
+          priority: 100
+          vnetSubnetResourceId: virtualNetwork.outputs.subnetResourceIds[0] // AppGatewaySubnet
+        }
+        {
+          name: 'DenyAll'
+          description: 'Deny all other traffic'
+          action: 'Deny'
+          priority: 2147483647
+          ipAddress: 'Any'
+        }
+      ]
+      // SCM site: Allow deployer IP for azd deploy
+      scmIpSecurityRestrictions: !empty(deployerIpAddress) ? [
+        {
+          name: 'AllowDeployerIP'
+          description: 'Allow deployment from deployer IP'
+          action: 'Allow'
+          priority: 100
+          ipAddress: '${deployerIpAddress}/32'
+        }
+        {
+          name: 'DenyAll'
+          description: 'Deny all other SCM traffic'
+          action: 'Deny'
+          priority: 2147483647
+          ipAddress: 'Any'
+        }
+      ] : []
+      scmIpSecurityRestrictionsUseMain: false // SCM site has its own rules
     }
   }
 }
@@ -662,7 +700,7 @@ module applicationGateway 'br/public:avm/res/network/application-gateway:0.6.0' 
         properties: {
           backendAddresses: [
             {
-              fqdn: appService.properties.defaultHostName
+              fqdn: appService.properties.defaultHostName // Use azurewebsites.net FQDN - private endpoint presents this cert
             }
           ]
         }
@@ -685,8 +723,7 @@ module applicationGateway 'br/public:avm/res/network/application-gateway:0.6.0' 
           port: 443
           protocol: 'Https'
           cookieBasedAffinity: 'Disabled'
-          pickHostNameFromBackendAddress: false
-          hostName: customDomainName // Resolves via private DNS CNAME to App Service private endpoint
+          pickHostNameFromBackendAddress: true // Use backend FQDN as Host header - required for private endpoint SSL
           requestTimeout: 180 // Increased for WebSocket connections (Streamlit)
           probe: {
             id: resourceId('Microsoft.Network/applicationGateways/probes', appGatewayName, 'appServiceHealthProbe')
